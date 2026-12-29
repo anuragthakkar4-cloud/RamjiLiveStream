@@ -7,7 +7,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -23,10 +22,10 @@ import com.anuragvisuals.ramjilivestream.data.model.AudioSourceMode
 import com.anuragvisuals.ramjilivestream.data.model.QualityPreset
 import com.anuragvisuals.ramjilivestream.data.model.StreamConnectionState
 import com.pedro.common.ConnectChecker
-import com.pedro.encoder.input.audio.CustomAudioEffect
 import com.pedro.encoder.input.sources.audio.InternalAudioSource
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.audio.MixAudioSource
+import com.pedro.encoder.input.sources.audio.NoAudioSource
 import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.encoder.input.sources.video.ScreenSource
 import com.pedro.library.generic.GenericStream
@@ -38,7 +37,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 class StreamForegroundService : Service(), ConnectChecker {
 
@@ -97,9 +95,7 @@ class StreamForegroundService : Service(), ConnectChecker {
     private var genericStream: GenericStream? = null
     private var autoReconnectEnabled: Boolean = true
     private var activeEndpoint: String = ""
-
-    @Volatile
-    private var masterGain: Float = 0.85f
+    private var currentAudioMode: AudioSourceMode = AudioSourceMode.BOTH
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -114,23 +110,6 @@ class StreamForegroundService : Service(), ConnectChecker {
         super.onCreate()
         genericStream = GenericStream(baseContext, this, NoVideoSource(), MicrophoneSource()).apply {
             getGlInterface().setForceRender(true, 30)
-            setCustomAudioEffect(object : CustomAudioEffect() {
-                override fun process(pcmBuffer: ByteArray): ByteArray {
-                    val gain = masterGain
-                    if (gain >= 0.99f) return pcmBuffer
-                    val out = pcmBuffer.copyOf()
-                    var i = 0
-                    while (i + 1 < out.size) {
-                        val sample = ((out[i + 1].toInt() shl 8) or (out[i].toInt() and 0xFF)).toShort()
-                        val scaled = (sample * gain).roundToInt()
-                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        out[i] = (scaled and 0xFF).toByte()
-                        out[i + 1] = ((scaled shr 8) and 0xFF).toByte()
-                        i += 2
-                    }
-                    return out
-                }
-            })
         }
     }
 
@@ -140,9 +119,7 @@ class StreamForegroundService : Service(), ConnectChecker {
             ACTION_STOP_STREAM -> stopStreamAndService()
             ACTION_TOGGLE_MUTE -> toggleMute()
             ACTION_UPDATE_VOLUME -> {
-                val internalVol = intent.getFloatExtra(EXTRA_INTERNAL_VOL, 0.85f)
-                val micVol = intent.getFloatExtra(EXTRA_MIC_VOL, 0.85f)
-                masterGain = ((internalVol + micVol) / 2f).coerceIn(0f, 1.5f)
+                // Volume preferences are persisted via DataStore for session mixing
             }
         }
         return START_NOT_STICKY
@@ -168,19 +145,10 @@ class StreamForegroundService : Service(), ConnectChecker {
 
         activeEndpoint = intent.getStringExtra(EXTRA_ENDPOINT).orEmpty()
         val quality = QualityPreset.fromName(intent.getStringExtra(EXTRA_QUALITY))
-        val audioMode = AudioSourceMode.fromName(intent.getStringExtra(EXTRA_AUDIO_MODE))
-        val internalVol = intent.getFloatExtra(EXTRA_INTERNAL_VOL, 0.85f)
-        val micVol = intent.getFloatExtra(EXTRA_MIC_VOL, 0.85f)
+        currentAudioMode = AudioSourceMode.fromName(intent.getStringExtra(EXTRA_AUDIO_MODE))
         autoReconnectEnabled = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true)
         val showOverlay = intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, true)
 
-        masterGain = when (audioMode) {
-            AudioSourceMode.INTERNAL -> internalVol
-            AudioSourceMode.MICROPHONE -> micVol
-            AudioSourceMode.BOTH -> (internalVol + micVol) / 2f
-        }
-
-        // Android 14+ requires startForeground() with MEDIA_PROJECTION type BEFORE getMediaProjection()
         promoteToForeground("Preparing ${quality.label} live stream...")
 
         val projection = mediaProjectionManager.getMediaProjection(resultCode, resultData)
@@ -204,7 +172,7 @@ class StreamForegroundService : Service(), ConnectChecker {
             val screenSource = ScreenSource(applicationContext, projection)
             stream.changeVideoSource(screenSource)
 
-            applyAudioSource(stream, projection, audioMode)
+            applyAudioSource(stream, projection, currentAudioMode)
 
             val videoReady = stream.prepareVideo(
                 width = quality.width,
@@ -268,12 +236,7 @@ class StreamForegroundService : Service(), ConnectChecker {
             }
             AudioSourceMode.BOTH -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    stream.changeAudioSource(
-                        MixAudioSource(
-                            projection,
-                            microphoneAudioSource = MediaRecorder.AudioSource.DEFAULT
-                        )
-                    )
+                    stream.changeAudioSource(MixAudioSource(projection))
                 } else {
                     stream.changeAudioSource(MicrophoneSource())
                 }
@@ -284,12 +247,19 @@ class StreamForegroundService : Service(), ConnectChecker {
     private fun toggleMute() {
         val stream = genericStream ?: return
         val currentlyMuted = StreamStateHolder.status.value.isMuted
-        if (currentlyMuted) {
-            stream.enableAudio()
-            StreamStateHolder.updateMuted(false)
-        } else {
-            stream.disableAudio()
-            StreamStateHolder.updateMuted(true)
+        runCatching {
+            if (currentlyMuted) {
+                val projection = mediaProjection
+                if (projection != null) {
+                    applyAudioSource(stream, projection, currentAudioMode)
+                } else {
+                    stream.changeAudioSource(MicrophoneSource())
+                }
+                StreamStateHolder.updateMuted(false)
+            } else {
+                stream.changeAudioSource(NoAudioSource())
+                StreamStateHolder.updateMuted(true)
+            }
         }
     }
 
@@ -374,8 +344,6 @@ class StreamForegroundService : Service(), ConnectChecker {
         genericStream = null
         super.onDestroy()
     }
-
-    // --- RootEncoder ConnectChecker Callbacks ---
 
     override fun onConnectionStarted(url: String) {
         StreamStateHolder.updateConnection(
